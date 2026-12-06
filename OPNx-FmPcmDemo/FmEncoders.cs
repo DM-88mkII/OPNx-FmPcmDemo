@@ -1,12 +1,10 @@
 
-
-
 namespace FmPcm
 {
 	/// <summary>
-	/// Base class for the FM "operator DAC" encoders.  Each chip writes the
-	/// per-sample amplitude through the Total Level (TL) registers of every FM
-	/// operator and lets the chip sum them.
+	/// Base class for the FM "operator DAC" encoders.  Each channel gets its
+	/// own mixed signal and writes it through the Total Level (TL) registers
+	/// of all of that channel's operators.
 	/// </summary>
 	abstract class FmEncoder
 	{
@@ -18,10 +16,19 @@ namespace FmPcm
 		
 		public abstract string Id { get; }
 		public abstract string DisplayName { get; }
+		public abstract int ChannelCount { get; }
+		public virtual string VgmFamily => Id;
 		
 		protected abstract uint Clock { get; }
 		protected abstract int ClockOffset { get; }
 		
+		public uint VgmClock => Clock;
+		public int VgmClockOffset => ClockOffset;
+		public int VgmRunupSamples(ushort Runup) => GetRunupSamples(Runup);
+		
+		protected IReadOnlyDictionary<int, float[]> Signals = null!;
+		protected int[] SelectedChannels = Array.Empty<int>();
+		protected bool NormalizeGain = true;
 		protected VgmWriter Vgm = null!;
 		
 		
@@ -29,22 +36,27 @@ namespace FmPcm
 		protected virtual int GetRunupSamples(ushort Runup) => 0;
 		protected abstract void WriteSetup(ushort Runup);
 		protected abstract void WriteFreeze();
-		protected abstract void WriteSample(double TimeSeconds, int Index, float A, float B);
+		protected abstract void WriteSample(double TimeSeconds, int Index);
+		protected virtual void ResetState() {}
 		
 		
 		
-		public byte[] Encode(float[] aWavA, float[] aWavB, ushort Runup)
+		public byte[] Encode(IReadOnlyDictionary<int, float[]> ChannelSignals, ushort Runup, bool NormalizeGain)
 		{
+			Signals = ChannelSignals;
+			this.NormalizeGain = NormalizeGain;
+			ResetState();
+			SelectedChannels = ChannelSignals.Keys.OrderBy(Channel => Channel).ToArray();
 			Vgm = new VgmWriter(Clock, ClockOffset);
 			
 			WriteSetup(Runup);
 			Vgm.AddWait(GetRunupSamples(Runup));
 			WriteFreeze();
 			
-			int MaxLength = Math.Max(aWavA.Length, aWavB.Length);
+			int MaxLength = ChannelSignals.Values.Select(Wav => Wav.Length).DefaultIfEmpty(0).Max();
 			if (MaxLength == 0) return Vgm.Build();
 			
-			WriteSample(0.0, 0, Sample(aWavA, 0), Sample(aWavB, 0));
+			WriteSample(0.0, 0);
 			
 			long TotalTicks = (long)Math.Ceiling(MaxLength * VgmRate / PcmRate);
 			long NextPcm = 1;
@@ -54,8 +66,7 @@ namespace FmPcm
 				
 				long TickNumber = Tick + 1;
 				while (NextPcm < MaxLength && (NextPcm * (long)VgmRate) <= (TickNumber * (long)PcmRate)){
-					int Index = (int)NextPcm;
-					WriteSample(TickNumber / VgmRate, Index, Sample(aWavA, Index), Sample(aWavB, Index));
+					WriteSample(TickNumber / VgmRate, (int)NextPcm);
 					NextPcm++;
 				}
 			}
@@ -64,6 +75,9 @@ namespace FmPcm
 		}
 		
 		
+		
+		protected float Sample(int Channel, int Index)
+			=> Sample(Signals[Channel], Index);
 		
 		protected static float Sample(float[] aWav, int Index)
 			=> (Index < aWav.Length)? aWav[Index]: 0f;
@@ -93,25 +107,30 @@ namespace FmPcm
 	abstract class OpnEncoder : FmEncoder
 	{
 		static readonly int[] OpOffsets = { 0, 8, 4, 12 };
+		
 		protected abstract int Channels { get; }
+		public override int ChannelCount => Channels;
 		protected abstract byte Command0 { get; }
 		protected virtual byte Command1 => Command0;
 		protected virtual bool HasPan => true;
-		int Slots => Channels; // one operator per sign and per stream, per channel
+		
+		// One coherent operator pair per channel; the second pair stays muted.
+		int Slots => NormalizeGain? SelectedChannels.Length: 1;
+		readonly Dictionary<int, byte> LastTl = new();
 		
 		
 		
 		protected override int GetRunupSamples(ushort Runup) => Runup;
+		protected override void ResetState() => LastTl.Clear();
 		
 		
 		
 		protected override void WriteSetup(ushort Runup)
 		{
-			for (int Ch = 0; Ch < Channels; Ch++){
-				// Disable all operators first, then set the DAC configuration.
+			foreach (int Ch in SelectedChannels){
 				for (int Op = 0; Op < 4; Op++){
 					WriteOp(Ch, Op, 0x30, 0x00); // DT1 & MT1
-					WriteOp(Ch, Op, 0x40, 0x7f); // TL
+					WriteTl(Ch, Op, 0x7f); // TL
 					WriteOp(Ch, Op, 0x50, 0x1f); // KS & AR
 					WriteOp(Ch, Op, 0x60, 0x00); // AM & DR
 					WriteOp(Ch, Op, 0x70, 0x00); // SR
@@ -130,7 +149,7 @@ namespace FmPcm
 			// Advance every operator from the phase reset by a different amount.
 			// op1/op3 use 0x7f, op2/op4 use 0x3f; after the runup all operators
 			// are frozen at approximately +90 / -90 degrees.
-			for (int Ch = 0; Ch < Channels; Ch++){
+			foreach (int Ch in SelectedChannels){
 				WriteReg(Ch, 0xa4, 0x30); // block 3
 				WriteReg(Ch, 0xa0, 0x01); // fnum 1
 				
@@ -145,7 +164,7 @@ namespace FmPcm
 		
 		protected override void WriteFreeze()
 		{
-			for (int Ch = 0; Ch < Channels; Ch++){
+			foreach (int Ch in SelectedChannels){
 				WriteReg(Ch, 0xa4, 0x00);
 				WriteReg(Ch, 0xa0, 0x01);
 				
@@ -160,19 +179,16 @@ namespace FmPcm
 		
 		
 		
-		protected override void WriteSample(double TimeSeconds, int Index, float A, float B)
+		protected override void WriteSample(double TimeSeconds, int Index)
 		{
-			byte TlA = Tl(Math.Abs(Clamped(A)), Slots, 1.0, 127);
-			byte TlB = Tl(Math.Abs(Clamped(B)), Slots, 1.0, 127);
-			bool PositiveA = A >= 0f;
-			bool PositiveB = B >= 0f;
-			
-			for (int Ch = 0; Ch < Channels; Ch++){
-				// op1 = A+, op2 = A-, op3 = B+, op4 = B-
-				WriteOp(Ch, 0, 0x40, PositiveA? TlA: (byte)0x7f);
-				WriteOp(Ch, 1, 0x40, PositiveA? (byte)0x7f: TlA);
-				WriteOp(Ch, 2, 0x40, PositiveB? TlB: (byte)0x7f);
-				WriteOp(Ch, 3, 0x40, PositiveB? (byte)0x7f: TlB);
+			foreach (int Ch in SelectedChannels){
+				double Value = Clamped(Sample(Ch, Index));
+				byte TlValue = Tl(Math.Abs(Value), Slots, 1.0, 127);
+				bool Positive = Value >= 0.0;
+				
+				// op1 = positive phase, op2 = negative phase
+				WriteTl(Ch, 0, Positive? TlValue: (byte)0x7f);
+				WriteTl(Ch, 1, Positive? (byte)0x7f: TlValue);
 			}
 		}
 		
@@ -193,6 +209,15 @@ namespace FmPcm
 		
 		void WriteOp(int Channel, int Op, byte Register, byte Value)
 			=> WriteReg(Channel, (byte)(Register + OpOffset(Op)), Value);
+		
+		void WriteTl(int Channel, int Op, byte Value)
+		{
+			byte Register = (byte)(0x40 + OpOffset(Op));
+			int Key = (Channel << 16) | Register;
+			if (LastTl.TryGetValue(Key, out byte Last) && Last == Value) return;
+			LastTl[Key] = Value;
+			WriteReg(Channel, Register, Value);
+		}
 		
 		void WriteKeyOn(int Channel, bool On)
 		{
@@ -261,6 +286,7 @@ namespace FmPcm
 	{
 		public override string Id => "YM2610B";
 		public override string DisplayName => "YM2610B (OPNB)";
+		public override string VgmFamily => "YM2610";
 		protected override uint Clock => 0x80000000u | 8000000u;
 		protected override int ClockOffset => 0x4c;
 		protected override int Channels => 6;
@@ -273,8 +299,7 @@ namespace FmPcm
 	/// <summary>YM2151 / OPM: 8 channels x 4 operators, four phase groups.</summary>
 	sealed class Ym2151Encoder : FmEncoder
 	{
-		const int Channels = 8;
-		const int Slots = 4; // 4 channels per stream
+		const int MaxChannels = 8;
 		
 		// Calibrated against the MAME OPM core: the operators are advanced to
 		// 45/135/225/315 degrees by the runup, then all drift together at KC=0.
@@ -288,18 +313,23 @@ namespace FmPcm
 		
 		public override string Id => "YM2151";
 		public override string DisplayName => "YM2151 (OPM)";
+		public override int ChannelCount => MaxChannels;
 		protected override uint Clock => 3579545;
 		protected override int ClockOffset => 0x30;
+		
+		int Slots => NormalizeGain? SelectedChannels.Length: 1;
+		readonly Dictionary<int, byte> LastTl = new();
 		
 		
 		
 		protected override int GetRunupSamples(ushort Runup) => RunupSamples;
+		protected override void ResetState() => LastTl.Clear();
 		
 		
 		
 		protected override void WriteSetup(ushort Runup)
 		{
-			for (int Ch = 0; Ch < Channels; Ch++){
+			foreach (int Ch in SelectedChannels){
 				Vgm.Write(0x54, (byte)(0x20 + Ch), 0xc7); // RL both, FB 0, CON 7
 				Vgm.Write(0x54, (byte)(0x28 + Ch), (byte)RunupKc);
 				Vgm.Write(0x54, (byte)(0x30 + Ch), 0x00); // KF
@@ -307,7 +337,7 @@ namespace FmPcm
 				for (int Op = 0; Op < 4; Op++){
 					int Offset = Op * 8 + Ch;
 					Vgm.Write(0x54, (byte)(0x40 + Offset), (byte)(1 + (Op * 2))); // ML 1/3/5/7
-					Vgm.Write(0x54, (byte)(0x60 + Offset), 0x7f); // TL muted
+					WriteTl(Ch, Op, 0x7f); // TL muted
 					Vgm.Write(0x54, (byte)(0x80 + Offset), 0x1f); // AR max
 					Vgm.Write(0x54, (byte)(0xa0 + Offset), 0x00); // D1R
 					Vgm.Write(0x54, (byte)(0xc0 + Offset), 0x00); // D2R
@@ -322,7 +352,7 @@ namespace FmPcm
 		
 		protected override void WriteFreeze()
 		{
-			for (int Ch = 0; Ch < Channels; Ch++){
+			foreach (int Ch in SelectedChannels){
 				Vgm.Write(0x54, (byte)(0x28 + Ch), 0x00); // KC = 0
 				Vgm.Write(0x54, (byte)(0x30 + Ch), 0x00); // KF = 0
 				
@@ -334,16 +364,18 @@ namespace FmPcm
 		
 		
 		
-		protected override void WriteSample(double TimeSeconds, int Index, float A, float B)
+		protected override void WriteSample(double TimeSeconds, int Index)
 		{
 			double Phase = (Phase0 + (PhaseHz * TimeSeconds)) % 1.0;
-			WriteStream(0, Clamped(A), Phase);
-			WriteStream(4, Clamped(B), Phase);
+			
+			foreach (int Ch in SelectedChannels){
+				WriteChannel(Ch, Clamped(Sample(Ch, Index)), Phase);
+			}
 		}
 		
 		
 		
-		void WriteStream(int FirstChannel, double Value, double Phase)
+		void WriteChannel(int Channel, double Value, double Phase)
 		{
 			double Amplitude = Math.Abs(Value);
 			bool Positive = Value >= 0.0;
@@ -362,11 +394,18 @@ namespace FmPcm
 			
 			byte TlValue = Tl(Amplitude, Slots, Available, 127);
 			
-			for (int Ch = FirstChannel; Ch < FirstChannel + Slots; Ch++){
-				for (int Op = 0; Op < 4; Op++){
-					Vgm.Write(0x54, (byte)(0x60 + (Op * 8) + Ch), (Op == Selected)? TlValue: (byte)0x7f);
-				}
+			for (int Op = 0; Op < 4; Op++){
+				WriteTl(Channel, Op, (Op == Selected)? TlValue: (byte)0x7f);
 			}
+		}
+		
+		void WriteTl(int Channel, int Op, byte Value)
+		{
+			int Register = 0x60 + (Op * 8) + Channel;
+			int Key = (Channel << 16) | Register;
+			if (LastTl.TryGetValue(Key, out byte Last) && Last == Value) return;
+			LastTl[Key] = Value;
+			Vgm.Write(0x54, (byte)Register, Value);
 		}
 	}
 	
@@ -381,13 +420,18 @@ namespace FmPcm
 		
 		
 		protected abstract int Channels { get; }
+		public override int ChannelCount => Channels;
 		protected abstract byte Command0 { get; }
 		protected virtual byte Command1 => Command0;
 		protected virtual bool IsOpl3 => false;
 		
+		int Slots => NormalizeGain? SelectedChannels.Length: 1;
+		readonly Dictionary<int, byte> LastTl = new();
+		
 		
 		
 		protected override int GetRunupSamples(ushort Runup) => RunupSamples;
+		protected override void ResetState() => LastTl.Clear();
 		
 		
 		
@@ -398,14 +442,14 @@ namespace FmPcm
 				WritePort(1, 0x04, 0x00); // 4-op mode off
 			}
 			
-			for (int Ch = 0; Ch < Channels; Ch++){
+			foreach (int Ch in SelectedChannels){
 				int Local = Ch % 9;
 				int Base = ((Local / 3) * 8) + (Local % 3);
 				
 				WriteReg(Ch, (byte)(0x20 + Base), 0x01);      // modulator ML 1
 				WriteReg(Ch, (byte)(0x20 + Base + 3), 0x03);  // carrier ML 3
-				WriteReg(Ch, (byte)(0x40 + Base), 0x3f);      // TL muted, KSL 0
-				WriteReg(Ch, (byte)(0x40 + Base + 3), 0x3f);
+				WriteTl(Ch, (byte)(0x40 + Base), 0x3f);      // TL muted, KSL 0
+				WriteTl(Ch, (byte)(0x40 + Base + 3), 0x3f);
 				WriteReg(Ch, (byte)(0x60 + Base), 0xf0);      // AR max, DR 0
 				WriteReg(Ch, (byte)(0x60 + Base + 3), 0xf0);
 				WriteReg(Ch, (byte)(0x80 + Base), 0x00);      // SL 0, RR 0
@@ -420,7 +464,7 @@ namespace FmPcm
 		
 		protected override void WriteFreeze()
 		{
-			for (int Ch = 0; Ch < Channels; Ch++){
+			foreach (int Ch in SelectedChannels){
 				int Local = Ch % 9;
 				int Base = ((Local / 3) * 8) + (Local % 3);
 				
@@ -433,38 +477,32 @@ namespace FmPcm
 		
 		
 		
-		protected override void WriteSample(double TimeSeconds, int Index, float A, float B)
+		protected override void WriteSample(double TimeSeconds, int Index)
 		{
-			if (IsOpl3){
-				WriteStream(0, 9, Clamped(A));
-				WriteStream(9, 9, Clamped(B));
-			} else {
-				WriteStream(0, 5, Clamped(A));
-				WriteStream(5, 4, Clamped(B));
-			}
-		}
-		
-		
-		
-		void WriteStream(int FirstChannel, int Slots, double Value)
-		{
-			double Amplitude = Math.Abs(Value);
-			bool Positive = Value >= 0.0;
-			byte TlValue = Tl(Amplitude, Slots, 1.0, MaxTl);
-			
-			for (int Ch = FirstChannel; Ch < FirstChannel + Slots; Ch++){
+			foreach (int Ch in SelectedChannels){
 				int Local = Ch % 9;
 				int Base = ((Local / 3) * 8) + (Local % 3);
+				double Value = Clamped(Sample(Ch, Index));
+				byte TlValue = Tl(Math.Abs(Value), Slots, 1.0, MaxTl);
+				bool Positive = Value >= 0.0;
 				
 				// modulator = positive phase, carrier = negative phase
-				WriteReg(Ch, (byte)(0x40 + Base), Positive? TlValue: (byte)0x3f);
-				WriteReg(Ch, (byte)(0x40 + Base + 3), Positive? (byte)0x3f: TlValue);
+				WriteTl(Ch, (byte)(0x40 + Base), Positive? TlValue: (byte)0x3f);
+				WriteTl(Ch, (byte)(0x40 + Base + 3), Positive? (byte)0x3f: TlValue);
 			}
 		}
 		
 		
 		
 		protected abstract void WritePort(int Port, byte Register, byte Value);
+		
+		void WriteTl(int Channel, byte Register, byte Value)
+		{
+			int Key = (Channel << 16) | Register;
+			if (LastTl.TryGetValue(Key, out byte Last) && Last == Value) return;
+			LastTl[Key] = Value;
+			WriteReg(Channel, Register, Value);
+		}
 		
 		void WriteReg(int Channel, byte Register, byte Value)
 		{

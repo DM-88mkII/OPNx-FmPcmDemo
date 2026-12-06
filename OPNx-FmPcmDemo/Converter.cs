@@ -4,6 +4,8 @@
 using System.Diagnostics;
 using System.Buffers.Binary;
 
+using static FmPcm.Program;
+
 
 
 namespace FmPcm
@@ -262,9 +264,5 @@ namespace FmPcm
 		
 		static float ValueToDb(float Value)
 			=> (Value <= 0f)? float.NegativeInfinity: MathF.Log10(Value) * 20f;
-		
-		
-		
-		static void clog(string Text) => Debug.WriteLine(Text);
 	}
 }

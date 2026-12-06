@@ -4,6 +4,8 @@
 using System.Text;
 using System.Diagnostics;
 
+using static FmPcm.Program;
+
 
 
 namespace FmPcm
@@ -84,9 +86,5 @@ namespace FmPcm
 			
 			clog($"WavReader : {FilePath}");
 		}
-		
-		
-		
-		static void clog(string Text) => Debug.WriteLine(Text);
 	}
 }

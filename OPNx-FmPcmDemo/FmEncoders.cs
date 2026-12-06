@@ -1,6 +1,15 @@
 
 namespace FmPcm
 {
+	enum ChannelPan
+	{
+		Both,
+		Left,
+		Right,
+	}
+	
+	
+	
 	/// <summary>
 	/// Base class for the FM "operator DAC" encoders.  Each channel gets its
 	/// own mixed signal and writes it through the Total Level (TL) registers
@@ -18,6 +27,9 @@ namespace FmPcm
 		public abstract string DisplayName { get; }
 		public abstract int ChannelCount { get; }
 		public virtual string VgmFamily => Id;
+		public virtual bool SupportsPan => false;
+		public virtual bool SupportsHiRes => false;
+		public virtual int HiResChannelCount => ChannelCount;
 		
 		protected abstract uint Clock { get; }
 		protected abstract int ClockOffset { get; }
@@ -27,8 +39,10 @@ namespace FmPcm
 		public int VgmRunupSamples(ushort Runup) => GetRunupSamples(Runup);
 		
 		protected IReadOnlyDictionary<int, float[]> Signals = null!;
+		protected IReadOnlyDictionary<int, ChannelPan> ChannelPans = null!;
 		protected int[] SelectedChannels = Array.Empty<int>();
 		protected bool NormalizeGain = true;
+		protected bool HiRes;
 		protected VgmWriter Vgm = null!;
 		
 		
@@ -41,10 +55,12 @@ namespace FmPcm
 		
 		
 		
-		public byte[] Encode(IReadOnlyDictionary<int, float[]> ChannelSignals, ushort Runup, bool NormalizeGain)
+		public byte[] Encode(IReadOnlyDictionary<int, float[]> ChannelSignals, IReadOnlyDictionary<int, ChannelPan> ChannelPans, ushort Runup, bool NormalizeGain, bool HiRes)
 		{
 			Signals = ChannelSignals;
+			this.ChannelPans = ChannelPans;
 			this.NormalizeGain = NormalizeGain;
+			this.HiRes = HiRes;
 			ResetState();
 			SelectedChannels = ChannelSignals.Keys.OrderBy(Channel => Channel).ToArray();
 			Vgm = new VgmWriter(Clock, ClockOffset);
@@ -79,6 +95,9 @@ namespace FmPcm
 		protected float Sample(int Channel, int Index)
 			=> Sample(Signals[Channel], Index);
 		
+		protected ChannelPan PanOf(int Channel)
+			=> ChannelPans.TryGetValue(Channel, out ChannelPan Pan)? Pan: ChannelPan.Both;
+		
 		protected static float Sample(float[] aWav, int Index)
 			=> (Index < aWav.Length)? aWav[Index]: 0f;
 		
@@ -99,6 +118,46 @@ namespace FmPcm
 		}
 		
 		protected static double Clamped(double Value) => Math.Clamp(Value, -1.0, 1.0);
+		
+		/// <summary>
+		/// Greedy weighted quantizer. Maxima must be sorted from largest to
+		/// smallest contribution. Each returned TL drives one operator slice.
+		/// </summary>
+		protected static void SliceTls(double Amplitude, ReadOnlySpan<double> Maxima, int MaxTl, Span<byte> Result)
+		{
+			double Remaining = Amplitude;
+			
+			for (int i = 0; i < Maxima.Length; i++){
+				double Max = Maxima[i];
+				double Q = (Max > 0.0)? Math.Clamp(Remaining / Max, 0.0, 1.0): 0.0;
+				double Desired = Max * Q;
+				double RawTl = (Desired > 0.0)? (-20.0 * Math.Log10(Desired) / TlStep): MaxTl;
+				int Value = (Desired <= 0.0)? MaxTl: (int)((i == Maxima.Length - 1)? Math.Round(RawTl): Math.Ceiling(RawTl));
+				Value = Math.Clamp(Value, 0, MaxTl);
+				Result[i] = (byte)Value;
+				
+				double Actual = Math.Pow(10.0, (-Value * TlStep) / 20.0);
+				Remaining = Math.Max(0.0, Remaining - Actual);
+			}
+		}
+		
+		protected static byte PanBitsOpn(ChannelPan Pan) => Pan switch {
+			ChannelPan.Left => 0x80,
+			ChannelPan.Right => 0x40,
+			_ => 0xc0,
+		};
+		
+		protected static byte PanBitsOpm(ChannelPan Pan) => Pan switch {
+			ChannelPan.Left => 0x40,
+			ChannelPan.Right => 0x80,
+			_ => 0xc0,
+		};
+		
+		protected static byte PanBitsOpl(ChannelPan Pan) => Pan switch {
+			ChannelPan.Left => 0x10,
+			ChannelPan.Right => 0x20,
+			_ => 0x30,
+		};
 	}
 	
 	
@@ -110,12 +169,15 @@ namespace FmPcm
 		
 		protected abstract int Channels { get; }
 		public override int ChannelCount => Channels;
+		public override bool SupportsPan => HasPan;
+		public override bool SupportsHiRes => true;
 		protected abstract byte Command0 { get; }
 		protected virtual byte Command1 => Command0;
 		protected virtual bool HasPan => true;
 		
 		// One coherent operator pair per channel; the second pair stays muted.
 		int Slots => NormalizeGain? SelectedChannels.Length: 1;
+		static readonly double[] HiResWeights = { 8.0 / 9.0, 1.0 / 9.0 };
 		readonly Dictionary<int, byte> LastTl = new();
 		
 		
@@ -141,7 +203,7 @@ namespace FmPcm
 				WriteReg(Ch, 0xa4, 0x00); // block & fnum high
 				WriteReg(Ch, 0xa0, 0x00); // fnum low
 				WriteReg(Ch, 0xb0, 0x07); // FB & ALG = 7 (all operators are carriers)
-				if (HasPan) WriteReg(Ch, 0xb4, 0xc0); // L/R on, AMS/PMS off
+				if (HasPan) WriteReg(Ch, 0xb4, PanBitsOpn(PanOf(Ch))); // hard L/R pan
 				
 				WriteKeyOn(Ch, true);
 			}
@@ -181,14 +243,28 @@ namespace FmPcm
 		
 		protected override void WriteSample(double TimeSeconds, int Index)
 		{
+			double Scale = NormalizeGain? (1.0 / SelectedChannels.Length): 1.0;
+			Span<byte> Tls = stackalloc byte[2];
+			
 			foreach (int Ch in SelectedChannels){
 				double Value = Clamped(Sample(Ch, Index));
-				byte TlValue = Tl(Math.Abs(Value), Slots, 1.0, 127);
 				bool Positive = Value >= 0.0;
 				
-				// op1 = positive phase, op2 = negative phase
-				WriteTl(Ch, 0, Positive? TlValue: (byte)0x7f);
-				WriteTl(Ch, 1, Positive? (byte)0x7f: TlValue);
+				if (HiRes){
+					SliceTls(Math.Abs(Value) * Scale, HiResWeights, 127, Tls);
+					
+					// op1/op3 = positive phase, op2/op4 = negative phase
+					WriteTl(Ch, 0, Positive? Tls[0]: (byte)0x7f);
+					WriteTl(Ch, 1, Positive? (byte)0x7f: Tls[0]);
+					WriteTl(Ch, 2, Positive? Tls[1]: (byte)0x7f);
+					WriteTl(Ch, 3, Positive? (byte)0x7f: Tls[1]);
+				} else {
+					byte TlValue = Tl(Math.Abs(Value), Slots, 1.0, 127);
+					
+					// op1 = positive phase, op2 = negative phase
+					WriteTl(Ch, 0, Positive? TlValue: (byte)0x7f);
+					WriteTl(Ch, 1, Positive? (byte)0x7f: TlValue);
+				}
 			}
 		}
 		
@@ -314,6 +390,7 @@ namespace FmPcm
 		public override string Id => "YM2151";
 		public override string DisplayName => "YM2151 (OPM)";
 		public override int ChannelCount => MaxChannels;
+		public override bool SupportsPan => true;
 		protected override uint Clock => 3579545;
 		protected override int ClockOffset => 0x30;
 		
@@ -330,7 +407,7 @@ namespace FmPcm
 		protected override void WriteSetup(ushort Runup)
 		{
 			foreach (int Ch in SelectedChannels){
-				Vgm.Write(0x54, (byte)(0x20 + Ch), 0xc7); // RL both, FB 0, CON 7
+				Vgm.Write(0x54, (byte)(0x20 + Ch), (byte)(0x07 | PanBitsOpm(PanOf(Ch)))); // RL, FB 0, CON 7
 				Vgm.Write(0x54, (byte)(0x28 + Ch), (byte)RunupKc);
 				Vgm.Write(0x54, (byte)(0x30 + Ch), 0x00); // KF
 				
@@ -367,15 +444,19 @@ namespace FmPcm
 		protected override void WriteSample(double TimeSeconds, int Index)
 		{
 			double Phase = (Phase0 + (PhaseHz * TimeSeconds)) % 1.0;
+			Span<double> Sines = stackalloc double[4];
+			for (int Op = 0; Op < 4; Op++){
+				Sines[Op] = Math.Sin(2.0 * Math.PI * ((Phase + PhaseOffsets[Op]) % 1.0));
+			}
 			
 			foreach (int Ch in SelectedChannels){
-				WriteChannel(Ch, Clamped(Sample(Ch, Index)), Phase);
+				WriteChannel(Ch, Clamped(Sample(Ch, Index)), Sines);
 			}
 		}
 		
 		
 		
-		void WriteChannel(int Channel, double Value, double Phase)
+		void WriteChannel(int Channel, double Value, ReadOnlySpan<double> Sines)
 		{
 			double Amplitude = Math.Abs(Value);
 			bool Positive = Value >= 0.0;
@@ -384,7 +465,7 @@ namespace FmPcm
 			
 			if (Amplitude > 0.0){
 				for (int Op = 0; Op < 4; Op++){
-					double Sine = Math.Sin(2.0 * Math.PI * ((Phase + PhaseOffsets[Op]) % 1.0));
+					double Sine = Sines[Op];
 					if (((Sine >= 0.0) == Positive) && (Math.Abs(Sine) > Available)){
 						Available = Math.Abs(Sine);
 						Selected = Op;
@@ -421,6 +502,7 @@ namespace FmPcm
 		
 		protected abstract int Channels { get; }
 		public override int ChannelCount => Channels;
+		public override bool SupportsPan => IsOpl3;
 		protected abstract byte Command0 { get; }
 		protected virtual byte Command1 => Command0;
 		protected virtual bool IsOpl3 => false;
@@ -454,7 +536,8 @@ namespace FmPcm
 				WriteReg(Ch, (byte)(0x60 + Base + 3), 0xf0);
 				WriteReg(Ch, (byte)(0x80 + Base), 0x00);      // SL 0, RR 0
 				WriteReg(Ch, (byte)(0x80 + Base + 3), 0x00);
-				WriteReg(Ch, (byte)(0xc0 + Local), 0x31);     // FB 0, additive, L/R both
+				byte PanBits = IsOpl3? PanBitsOpl(PanOf(Ch)): (byte)0x30;
+				WriteReg(Ch, (byte)(0xc0 + Local), (byte)(0x01 | PanBits)); // FB 0, additive, L/R
 				WriteReg(Ch, (byte)(0xa0 + Local), 0xff);     // fnum low
 				WriteReg(Ch, (byte)(0xb0 + Local), 0x27);     // block 1, fnum high 3, key on
 			}

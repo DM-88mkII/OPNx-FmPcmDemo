@@ -113,6 +113,10 @@ namespace FmPcm
 			Channels = 1;
 			
 			clog($"WavReader : {FilePath} ({SourceRate} Hz, {SourceChannels} ch, {BitsPerSample} bit -> {TargetRate} Hz mono)");
+			if (SourceChannelCount > 1){
+				clog($"WARNING: {FilePath} has {SourceChannelCount} channels; downmixed to mono.");
+				clog("         Split stereo files into separate mono files and use --pan <channel>=left|right.");
+			}
 		}
 		
 		

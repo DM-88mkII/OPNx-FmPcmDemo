@@ -9,6 +9,7 @@ namespace FmPcm
 			public bool SawChannel;
 			public int? CurrentChannel;
 			public SortedDictionary<int, List<string>> ChannelFiles = new();
+			public SortedDictionary<int, ChannelPan> Pans = new();
 			public List<string> DefaultFiles = new();
 		}
 		
@@ -24,6 +25,7 @@ namespace FmPcm
 			string? Output = null;
 			ushort Runup = 900;
 			bool Normalize = true;
+			bool HiRes = false;
 			bool AllExpanded = false;
 			ChipJob? CurrentJob = null;
 			var Jobs = new List<ChipJob>();
@@ -99,6 +101,19 @@ namespace FmPcm
 					case "--raw":
 						Normalize = false;
 						break;
+					case "--hi-res":
+					case "--extra-operators":
+						HiRes = true;
+						break;
+					case "--pan":{
+						if (!TryTakeValue(args, ref i, InlineValue, Arg, out string? PanText) || !TryParsePan(PanText!, out int PanChannel, out ChannelPan Pan)){
+							clog("Invalid --pan value. Use --pan <channel>=left|right|both.");
+							return 1;
+						}
+						var Job = EnsureJob();
+						Job.Pans[PanChannel] = Pan;
+						break;
+					}
 					case "-ch":
 					case "--channel":{
 						if (!TryTakeValue(args, ref i, InlineValue, Arg, out string? ChannelText) || !int.TryParse(ChannelText, out int Channel) || Channel < 0){
@@ -146,6 +161,30 @@ namespace FmPcm
 				return 1;
 			}
 			
+			if (HiRes && AllExpanded){
+				clog("--hi-res cannot be used with --chip all.");
+				return 1;
+			}
+			
+			if (HiRes){
+				foreach (var Job in Jobs){
+					var NewEncoders = new List<FmEncoder>();
+					foreach (var Encoder in Job.Encoders){
+						if (Encoder.Id == "YMF262"){
+							NewEncoders.Add(new Ymf262HiResEncoder());
+						} else if (Encoder.Id == "YMF278B"){
+							NewEncoders.Add(new Ymf278BHiResEncoder());
+						} else if (Encoder.SupportsHiRes){
+							NewEncoders.Add(Encoder);
+						} else {
+							clog($"{Encoder.DisplayName} does not support --hi-res.");
+							return 1;
+						}
+					}
+					Job.Encoders = NewEncoders;
+				}
+			}
+			
 			foreach (var Job in Jobs){
 				if (Job.SawChannel && Job.DefaultFiles.Count > 0){
 					clog("Input files must be placed after a --channel group when --channel is used.");
@@ -175,15 +214,21 @@ namespace FmPcm
 							continue;
 						}
 						
+						if (HiRes && !Encoder.SupportsHiRes){
+							clog($"{Encoder.DisplayName} does not support --hi-res.");
+							return 1;
+						}
+						
+						int EffectiveChannels = HiRes? Encoder.HiResChannelCount: Encoder.ChannelCount;
 						SortedDictionary<int, float[]> Signals;
 						
 						if (Job.SawChannel){
 							Signals = new SortedDictionary<int, float[]>();
 							
 							foreach (var Pair in Job.ChannelFiles){
-								if (Pair.Key >= Encoder.ChannelCount){
+								if (Pair.Key >= EffectiveChannels){
 									if (Job.Encoders.Count == 1){
-										clog($"Channel {Pair.Key} is out of range for {Encoder.DisplayName} (0-{Encoder.ChannelCount - 1}).");
+										clog($"Channel {Pair.Key} is out of range for {Encoder.DisplayName} (0-{EffectiveChannels - 1}).");
 										return 1;
 									}
 									continue;
@@ -202,10 +247,22 @@ namespace FmPcm
 						} else {
 							float[] Mixed = MixFiles(Job.DefaultFiles, Cache, Normalize);
 							Signals = new SortedDictionary<int, float[]>();
-							for (int Ch = 0; Ch < Encoder.ChannelCount; Ch++) Signals[Ch] = Mixed;
+							for (int Ch = 0; Ch < EffectiveChannels; Ch++) Signals[Ch] = Mixed;
 						}
 						
-						var SingleVgm = Encoder.Encode(Signals, Runup, Normalize);
+						if (Job.Pans.Count > 0 && !Encoder.SupportsPan){
+							clog($"Warning: {Encoder.DisplayName} does not support stereo panning; --pan ignored.");
+						}
+						if (Encoder.SupportsPan && Job.Encoders.Count == 1){
+							foreach (int PanChannel in Job.Pans.Keys){
+								if (PanChannel >= EffectiveChannels){
+									clog($"Pan channel {PanChannel} is out of range for {Encoder.DisplayName} (0-{EffectiveChannels - 1}).");
+									return 1;
+								}
+							}
+						}
+						
+						var SingleVgm = Encoder.Encode(Signals, Job.Pans, Runup, Normalize, HiRes);
 						Streams.Add(new VgmChipStream {
 							Encoder = Encoder,
 							SingleVgm = SingleVgm,
@@ -235,6 +292,7 @@ namespace FmPcm
 			}
 			
 			string FileName = Output ?? DefaultOutputName(Streams);
+			if (Output == null && HiRes) FileName = System.IO.Path.ChangeExtension(FileName, null) + "_hires.vgm";
 			try {
 				System.IO.File.WriteAllBytes(FileName, Vgm);
 			} catch (Exception Ex) when (Ex is IOException or UnauthorizedAccessException){
@@ -262,6 +320,38 @@ namespace FmPcm
 			}
 			Value = Args[++Index];
 			return true;
+		}
+		
+		
+		
+		static bool TryParsePan(string Text, out int Channel, out ChannelPan Pan)
+		{
+			Channel = 0;
+			Pan = ChannelPan.Both;
+			int Separator = Text.IndexOf('=');
+			if (Separator < 0) Separator = Text.IndexOf(':');
+			if (Separator <= 0) return false;
+			if (!int.TryParse(Text[..Separator], out Channel) || Channel < 0) return false;
+			
+			switch (Text[(Separator + 1)..].Trim().ToLowerInvariant()){
+				case "l":
+				case "left":
+					Pan = ChannelPan.Left;
+					return true;
+				case "r":
+				case "right":
+					Pan = ChannelPan.Right;
+					return true;
+				case "b":
+				case "both":
+				case "c":
+				case "center":
+				case "centre":
+					Pan = ChannelPan.Both;
+					return true;
+				default:
+					return false;
+			}
 		}
 		
 		
@@ -387,6 +477,8 @@ namespace FmPcm
 			clog("  -o, --output <file>   output VGM path");
 			clog("      --runup <n>       OPN phase runup in 44.1kHz samples (default: 900)");
 			clog("      --no-normalize    do not attenuate for added files/channels (may clip)");
+			clog("      --hi-res          use secondary operators / OPL3 4-op weighted slices");
+			clog("      --pan <n>=<side>  hard-pan channel n: left, right, or both");
 			clog("  -h, --help            show this help");
 			clog("");
 			clog("Chips: ym2612, ym2203, ym2608, ym2610, ym2610b, ym2151,");
@@ -404,6 +496,7 @@ namespace FmPcm
 			clog("  FmPcm -c ym2612 -ch 0 sample.wav");
 			clog("  FmPcm -c ym2612 -ch 0 a.wav b.wav");
 			clog("  FmPcm -c ym2151 -ch 0 a.wav -ch 1 b.wav");
+			clog("  FmPcm -c ym2151 -ch 0 left.wav -ch 1 right.wav --pan 0=left --pan 1=right");
 			clog("  FmPcm -c ym2612 -ch 0 a.wav -c ym2151 -ch 0 b.wav -o multi.vgm");
 			clog("  FmPcm -c ym2612 -ch 0 a.wav -c ym2612 -ch 0 b.wav -o dual.vgm");
 			clog("  FmPcm -c all a.wav b.wav -o allchips.vgm");

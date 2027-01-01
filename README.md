@@ -1,4 +1,4 @@
-# OPNx-FmPcmDemo
+# VGM-FmPcmDemo
 
 FM音源のオペレータをDACとして使うPCM再生デモです。PCMチャンネルを使わず、FMチャンネルのTL（Total Level）を16kHzで更新することで音声を再生します。
 
